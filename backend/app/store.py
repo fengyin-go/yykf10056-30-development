@@ -31,17 +31,34 @@ class Store:
         return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
-    def edit(self, module):
+    def edit(self, *modules):
+        """读写一个或多个模块；同一事务内跨模块回写时快照保持一致。
+
+        已经在事务里再次调用时不新开事务，而是把新模块并入外层事务一起提交，
+        避免自锁和漏提交。
+        """
+        names = tuple(dict.fromkeys(modules))
+        active = self.active.get()
+        if active:
+            db, records, pending = active
+            for name in names:
+                records.setdefault(name, self.read(db, name))
+                if name not in pending:
+                    pending.append(name)
+            yield records
+            return
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            records = {name: self.read(db, name) for name in names}
+            pending = list(names)
+            token = self.active.set((db, records, pending))
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield records
+                for name in pending:
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(records[name], ensure_ascii=False), name),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -53,13 +70,17 @@ class Store:
         return json.loads(row[0]) if row else []
 
     def module_names(self):
-        return sorted(SEED_ROWS)
+        with closing(self.connect()) as db:
+            names = {row[0] for row in db.execute("SELECT name FROM modules")}
+        return sorted(names | set(SEED_ROWS))
 
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, records, _pending = active
+            if module in records:
+                return records[module]
+            return self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 

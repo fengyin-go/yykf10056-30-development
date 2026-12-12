@@ -9,6 +9,12 @@
         <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
           登记{{ meta.entity }}
         </button>
+        <button v-if="meta.templatePath" class="btn" data-testid="download-template" type="button" @click="downloadTemplate">
+          下载导入模板
+        </button>
+        <button v-if="meta.importPath" class="btn" data-testid="open-import" type="button" @click="openImport">
+          导入回执文件
+        </button>
         <button class="btn" data-testid="export" type="button" @click="exportRows">
           导出{{ meta.name }}清单
         </button>
@@ -60,6 +66,24 @@
             >
               {{ action }}
             </button>
+            <a
+              v-if="meta.sheetPath"
+              class="link"
+              :data-testid="`sheet-${row.id}`"
+              :href="sheetUrl(row)"
+              :download="`task-${row.id}-receipt.csv`"
+            >
+              导出回执表
+            </a>
+            <button
+              v-if="meta.showSettlement && row.status !== '已结清'"
+              class="link"
+              data-testid="view-evidence"
+              type="button"
+              @click="loadEvidence(row)"
+            >
+              查看结清证据
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
@@ -84,6 +108,75 @@
           </button>
         </div>
       </form>
+    </div>
+
+    <div v-if="showImport" class="modal-backdrop" data-testid="import-modal">
+      <form class="modal" @submit.prevent="submitImport">
+        <h3>导入{{ meta.name }}回执</h3>
+        <p class="page-desc">
+          同一派工同一田块只记一次实测；已结清地段保留首次回执和车辆，补交不会重开已结地段。
+        </p>
+        <label class="create-field">
+          <span>对应作业单</span>
+          <select v-model="importTaskId" data-testid="import-task">
+            <option value="">按文件里的派工单号匹配</option>
+            <option v-for="task in taskOptions" :key="task.id" :value="String(task.id)">
+              {{ task.登记编号 }} · {{ task.作业田块 || task.田块编号 }}
+            </option>
+          </select>
+        </label>
+        <label class="create-field">
+          <span>回执文件（CSV）</span>
+          <input ref="fileInput" data-testid="import-file" type="file" accept=".csv,text/csv" @change="onFileChange" />
+        </label>
+        <div v-if="importPreview.length" class="import-preview" data-testid="import-preview">
+          <p>识别到 {{ importPreview.length }} 行实测；未填深度或旋耕次数的行会记入待补测。</p>
+          <ul>
+            <li v-for="(line, index) in importPreview.slice(0, 8)" :key="index">
+              {{ line.田块 || '（无田块）' }}：{{ line.实测深度厘米 || '缺深度' }} / {{ line.旋耕次数 || '缺次数' }} 次
+              · {{ line.执行车辆 || '未填车辆' }}
+            </li>
+          </ul>
+        </div>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="showImport = false">取消</button>
+          <button class="btn primary" data-testid="submit-import" type="submit" :disabled="!importFile || importing">
+            {{ importing ? '导入中…' : '确认导入' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="evidence" class="modal-backdrop" data-testid="evidence-modal">
+      <div class="modal">
+        <h3>结清证据 · {{ evidence.dispatch_no }}</h3>
+        <p class="page-desc">{{ evidence.settle?.message || evidence.progress?.task_status }}</p>
+        <p class="page-desc" data-testid="evidence-signed">
+          已签收时点：{{ evidence.progress?.signed_at || '—' }}；
+          可先行结清：{{ (evidence.progress?.completable_plots || []).join('、') || '无' }}
+        </p>
+        <table class="data-table">
+          <thead>
+            <tr><th>田块</th><th>状态</th><th>实测深度</th><th>旋耕次数</th><th>执行车辆</th><th>缺项</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in evidence.rows" :key="row.田块" :data-testid="`evidence-${row.田块}`">
+              <td>{{ row.田块 }}</td>
+              <td>{{ row.状态 }}</td>
+              <td>{{ row.实测深度厘米 || '—' }}</td>
+              <td>{{ row.旋耕次数 || '—' }}</td>
+              <td>{{ row.执行车辆 || '—' }}</td>
+              <td>{{ row.缺项?.length ? row.缺项.join('、') : '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-if="evidence.incomplete?.length" class="error-text" data-testid="evidence-owed">
+          欠：{{ owedText }}
+        </p>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="evidence = null">关闭</button>
+        </div>
+      </div>
     </div>
 
     <footer class="page-foot">
@@ -206,8 +299,101 @@ async function reload() {
 
 onMounted(reload)
 
-// ---- 跨模块联动 ----
+// ---- 回执导入 / 结清证据 ----
 import { request } from '@/api/client'
+import { parseCsv, readFileText, toCsvFile } from '@/api/receipt-csv'
+
+const showImport = ref(false)
+const importing = ref(false)
+const importFile = ref<File | null>(null)
+const importTaskId = ref('')
+const importPreview = ref<Record<string, string>[]>([])
+const taskOptions = ref<EntryRow[]>([])
+const evidence = ref<Record<string, any> | null>(null)
+
+type OwedItem = { 田块: string; 缺项: string[] }
+const owedText = computed(() =>
+  ((evidence.value?.incomplete || []) as OwedItem[])
+    .map((item) => `${item.田块}（${item.缺项.join('、')}）`)
+    .join('；'),
+)
+
+function openImport() {
+  importFile.value = null
+  importPreview.value = []
+  importTaskId.value = meta.key === 'tillagereceipt' ? '' : ''
+  errorMessage.value = ''
+  showImport.value = true
+  void loadTaskOptions()
+}
+
+async function loadTaskOptions() {
+  if (meta.key !== 'tillagereceipt') return
+  try {
+    const payload = await listEntries('task', {})
+    taskOptions.value = payload.items
+  } catch {
+    taskOptions.value = []
+  }
+}
+
+async function onFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0] || null
+  importFile.value = file
+  importPreview.value = file ? parseCsv(await readFileText(file)) : []
+}
+
+async function submitImport() {
+  if (!importFile.value) return
+  importing.value = true
+  errorMessage.value = ''
+  try {
+    const target = meta.importPath as string
+    const path = importTaskId.value ? `${target}?task_id=${importTaskId.value}` : target
+    const response = await request(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/csv' },
+      body: await importFile.value.text(),
+    })
+    const result = await response.json()
+    if (!result.ok) throw new Error(result.message)
+    showImport.value = false
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '回执导入失败'
+  } finally {
+    importing.value = false
+  }
+}
+
+function sheetUrl(row: EntryRow) {
+  return (meta.sheetPath as string).replace('{id}', String(row.id))
+}
+
+async function loadEvidence(row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    const response = await request(`/api/task/evidence/${row.id}`)
+    if (!response.ok) throw new Error('结清证据读取失败')
+    evidence.value = await response.json()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '结清证据读取失败'
+  }
+}
+
+async function downloadTemplate() {
+  errorMessage.value = ''
+  try {
+    const response = await request(meta.templatePath as string)
+    if (!response.ok) throw new Error('模板下载失败')
+    toCsvFile(`${meta.key}-template.csv`, await response.text())
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '模板下载失败'
+  }
+}
+
+// ---- 跨模块联动 ----
 
 const crossLinks = CROSS_MODULE_MAP[props.moduleKey] || []
 const crossResult = ref<Record<string, unknown> | null>(null)

@@ -15,6 +15,8 @@ class BaseModuleService:
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
     ACTION_HOLD = None
+    # 子类在校验失败时可写入 create_error，路由层据此返回可读原因。
+    create_error = ""
 
     def list_entries(
         self,

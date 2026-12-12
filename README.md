@@ -54,6 +54,8 @@ npm run dev
 | 农时编排 | `season` | 农时 | 农时名称、起止日期、作物类型 |
 | 农机调度 | `machine` | 农机 | 农机编号、农机类型、驾驶员 |
 | 作业通知 | `task` | 作业单 | 作业日期、作业类型、田块编号 |
+| 耕耘回执 | `tillagereceipt` | 回执 | 派工单号、田块、实测深度、旋耕次数、执行车辆 |
+| 耕耘交割 | `tillagesettle` | 交割记录 | 结清方式、覆盖田块、待办说明、结清时点 |
 | 耕耘记录 | `tillage` | 耕耘记录 | 作业日期、耕地深度、旋耕次数 |
 | 播种记录 | `seed` | 播种记录 | 播种日期、种子品种、播种量斤 |
 | 灌溉安排 | `irrigate` | 灌溉安排 | 灌溉日期、灌溉方式、水量方 |
@@ -77,3 +79,24 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 耕耘回执与派工结清
+
+作业通知负责派工，另有一张承包方交回的现场验收回执表把实测结果带回原派工，
+值班员再用**同一份原派工**办理结清，未办地段留在原通知待补，不另发一笔派工。
+
+- `GET /api/task/receipt-sheet/{id}`：按派工导出回执表（预填派工单号与田块），
+  下载到现场填实测深度、旋耕次数、执行车辆后交回。
+- `POST /api/tillagereceipt/import`：导入回执 CSV，原始请求体即文件内容
+  （`Content-Type: text/csv`），也兼容 multipart 单文件和 JSON `{content}`。
+  同一派工同一田块只保留一份实测：重复导入原文件记 `duplicates`，不重复计数；
+  补交只补空字段，已结清地段保留首次回执、执行车辆和深度。
+- `GET /api/tillagereceipt/export`、`GET /api/tillagereceipt/template`：回执清单导出与模板。
+- `GET /api/task/evidence/{id}`、`GET /api/tillagesettle/evidence/{id}`：可办范围、
+  已签收时点、缺项和受理中的整趟申请。
+- `POST /api/tillagesettle/request/{id}`：先受理整趟结清申请；证据未齐时申请保留。
+- `POST /api/tillagesettle/settle/{id}`：`mode=实测结清` 按已核实地段先行结清
+  （`keep_request=true` 时保留原整趟申请）；`mode=整趟交割` 要求全部田块证据齐备，
+  否则返回欠哪一行。不能用别的田块回执顶替，未齐备地段不会被标成已完成。
+- 工作台上作业通知的行内动作“实测结清”“整趟交割”“整趟申请”走同一套服务，
+  结清后回写作业单的实测进度、结清情况、待办说明和签收时点。

@@ -85,7 +85,11 @@ def get_entry(module: str, entry_id: int) -> dict[str, Any]:
 @router.post("/{module}", response_model=ActionResult)
 def create_entry(module: str, payload: EntryPayload) -> ActionResult:
     service = require_service(module)
+    service.create_error = ""
     entry, missing = service.create_entry(payload.values)
+    error = getattr(service, "create_error", "")
+    if error:
+        return ActionResult(ok=False, message=str(error))
     if missing:
         return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")
     return ActionResult(ok=True, message=f"{service.ENTITY}已登记", entry=entry)
